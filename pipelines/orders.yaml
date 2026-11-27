@@ -1,0 +1,41 @@
+# One file = one daily pipeline. Add a file + `terraform apply` for a new table.
+# {{dt}} = load date (default: yesterday UTC). ${db} is filled in by Terraform.
+# The MERGE must be idempotent (re-running a date is safe) and a SINGLE statement.
+owner: data-platform            # team or email that answers for this dataset (required)
+target_table: ${db}.orders_iceberg
+
+# The platform creates BOTH tables from this block (CREATE ... IF NOT EXISTS) at deploy time and at the start
+# of each run, and ADDs new columns. Dropping or retyping a column is never automatic (needs a migration).
+schema:
+  format: csv                   # csv | json | parquet
+  partition_start: 2026-01-01   # first dt for the raw table's partition projection
+  columns:                      # csv/json raw tables keep date/timestamp as string; the MERGE casts them
+    - {name: order_id,    type: bigint, key: true}
+    - {name: customer_id, type: bigint}
+    - {name: order_date,  type: date}
+    - {name: status,      type: string}
+    - {name: amount,      type: double}
+  partition_by: [month(order_date)]   # Iceberg partition transforms (optional)
+
+source:
+  table: ${db}.raw_orders_daily
+  partition_column: dt
+  s3_prefix: raw/orders_daily/dt={{dt}}/
+  ready_marker: _SUCCESS      # upstream writes this LAST; its arrival (S3 event) starts the load. Must equal var.ready_marker_name
+
+checks:                        # data-quality gate on the source partition, run BEFORE the MERGE
+  min_rows: 1
+  key_columns: [order_id]      # duplicate keys would make MERGE fail / be non-deterministic
+  not_null: [order_id, order_date]
+
+merge_sql: |
+  MERGE INTO ${db}.orders_iceberg t
+  USING (
+    SELECT order_id, customer_id, CAST(order_date AS date) AS order_date, status, amount
+    FROM ${db}.raw_orders_daily
+    WHERE dt = '{{dt}}'
+  ) s
+  ON t.order_id = s.order_id
+  WHEN MATCHED THEN UPDATE SET status = s.status, amount = s.amount
+  WHEN NOT MATCHED THEN INSERT (order_id, customer_id, order_date, status, amount)
+    VALUES (s.order_id, s.customer_id, s.order_date, s.status, s.amount)

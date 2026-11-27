@@ -1,0 +1,115 @@
+name: tables
+# Creates the database + raw/Iceberg tables from pipelines/*.yaml directly in Athena/Glue (no Terraform).
+#   pull request -> tests + lint + DRY RUN (read-only, shows what would be created)
+#   merge to main -> apply to dev, then prod (prod waits for the approval configured on the GitHub Environment)
+#   manual        -> Actions > tables > Run workflow (pick environment, optional single dataset)
+#
+# One-time setup (repo variables; role ARNs come from `terraform output` in bootstrap/):
+#   AWS_REGION, AWS_PLAN_ROLE_ARN_DEV
+#   DATABASE_DEV, DATA_BUCKET_DEV, WORKGROUP_DEV      DATABASE_PROD, DATA_BUCKET_PROD, WORKGROUP_PROD
+#   Environment variable AWS_APPLY_ROLE_ARN on the `dev` and `prod` GitHub Environments
+
+on:
+  pull_request:
+    paths: ["pipelines/**", "scripts/ddl.py", "scripts/**", "tests/**", ".github/workflows/tables.yml"]
+  push:
+    branches: [main]
+    paths: ["pipelines/**", "scripts/ddl.py", "scripts/**"]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to apply to
+        type: choice
+        options: [dev, prod]
+        default: dev
+      pipeline:
+        description: Only this dataset (file name without .yaml); empty = all
+        required: false
+
+permissions:
+  id-token: write   # OIDC to AWS, no stored keys
+  contents: read
+
+concurrency:
+  group: tables-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install boto3 pyyaml pytest && pytest -q tests
+      - name: lint dataset specs + preview generated DDL
+        run: |
+          python scripts/lint_pipelines.py --print-ddl | tee ddl-preview.txt
+          { echo '### DDL generated from pipelines/*.yaml'; echo '```sql'; cat ddl-preview.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  dry-run:
+    if: github.event_name == 'pull_request'
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install boto3 pyyaml
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN_DEV }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: dry run against dev (read-only)
+        env:
+          DATABASE: ${{ vars.DATABASE_DEV }}
+          DATA_BUCKET: ${{ vars.DATA_BUCKET_DEV }}
+          WORKGROUP: ${{ vars.WORKGROUP_DEV }}
+        run: python scripts/provision_tables.py --dry-run
+
+  apply-dev:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev')
+    needs: check
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install boto3 pyyaml
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: create database + tables
+        env:
+          DATABASE: ${{ vars.DATABASE_DEV }}
+          DATA_BUCKET: ${{ vars.DATA_BUCKET_DEV }}
+          WORKGROUP: ${{ vars.WORKGROUP_DEV }}
+          PIPELINE: ${{ inputs.pipeline }}
+        run: python scripts/provision_tables.py ${PIPELINE:+--pipeline "$PIPELINE"}
+
+  apply-prod:
+    if: >-
+      always() && needs.check.result == 'success' &&
+      ((github.event_name == 'push' && needs.apply-dev.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.environment == 'prod'))
+    needs: [check, apply-dev]
+    runs-on: ubuntu-latest
+    environment: prod   # add required reviewers on this GitHub Environment = manual approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install boto3 pyyaml
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: create database + tables
+        env:
+          DATABASE: ${{ vars.DATABASE_PROD }}
+          DATA_BUCKET: ${{ vars.DATA_BUCKET_PROD }}
+          WORKGROUP: ${{ vars.WORKGROUP_PROD }}
+          PIPELINE: ${{ inputs.pipeline }}
+        run: python scripts/provision_tables.py ${PIPELINE:+--pipeline "$PIPELINE"}

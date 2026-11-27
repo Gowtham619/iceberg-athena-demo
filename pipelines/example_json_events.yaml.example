@@ -1,0 +1,38 @@
+# Template for nested JSON (JSON Lines: one object per line). Rename to <name>.yaml to activate.
+# Raw table = JsonSerDe over the landing files; nested types are kept as struct/array/map.
+# Flatten the fields people filter on in the MERGE; keep the rest nested.
+owner: data-platform
+target_table: ${db}.events
+
+schema:
+  format: json
+  columns:
+    - {name: event_id, type: string, key: true}
+    - {name: event_ts, type: timestamp}             # raw table holds it as string; cast in the MERGE
+    - {name: user_id,  type: string}
+    - {name: country,  type: string}
+    - {name: items,    type: "array<struct<sku:string,qty:int>>"}
+  partition_by: [day(event_ts)]
+
+source:
+  table: ${db}.raw_events_daily
+  partition_column: dt
+  s3_prefix: raw/events_daily/dt={{dt}}/
+  ready_marker: _SUCCESS
+
+checks:
+  min_rows: 1
+  key_columns: [event_id]
+  not_null: [event_id]
+
+merge_sql: |
+  MERGE INTO ${db}.events t
+  USING (
+    SELECT event_id, CAST(event_ts AS timestamp) AS event_ts, user_id, country, items
+    FROM ${db}.raw_events_daily
+    WHERE dt = '{{dt}}'
+  ) s
+  ON t.event_id = s.event_id
+  WHEN MATCHED THEN UPDATE SET event_ts = s.event_ts, user_id = s.user_id, country = s.country, items = s.items
+  WHEN NOT MATCHED THEN INSERT (event_id, event_ts, user_id, country, items)
+    VALUES (s.event_id, s.event_ts, s.user_id, s.country, s.items)
